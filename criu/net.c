@@ -3052,8 +3052,7 @@ int net_set_ext(struct ns_id *ns)
 {
 	int fd, ret;
 
-	fd = inherit_fd_lookup_id(ns->ext_key);
-	if (fd < 0) {
+	if (!inherit_fd_lookup_id(ns->ext_key, &fd) || fd < 0) {
 		pr_err("Unable to find an external netns: %s\n", ns->ext_key);
 		return -1;
 	}
@@ -3453,6 +3452,7 @@ static inline FILE *redirect_nftables_output(struct nft_ctx *nft)
 	fp = fdopen(fd, "w");
 	if (!fp) {
 		pr_perror("fdopen() to redirect nftables output failed");
+		close(fd);
 		return NULL;
 	}
 
@@ -3495,8 +3495,10 @@ static inline int nftables_lock_network_internal(bool restore)
 	ret = NFT_RUN_CMD(nft, buf);
 	if (ret) {
 		/* The network has been locked on dump. */
-		if (restore && errno == EEXIST)
-			return 0;
+		if (restore && errno == EEXIST) {
+			exit_code = 0;
+			goto out;
+		}
 		goto err2;
 	}
 
@@ -3595,8 +3597,10 @@ static inline int nftables_network_unlock(void)
 		return -1;
 
 	fp = redirect_nftables_output(nft);
-	if (!fp)
+	if (!fp) {
+		nft_ctx_free(nft);
 		return -1;
+	}
 
 	snprintf(buf, sizeof(buf), "delete table %s", table);
 	if (NFT_RUN_CMD(nft, buf))

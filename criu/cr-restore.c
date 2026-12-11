@@ -1133,6 +1133,9 @@ static inline int fork_with_pid(struct pstree_item *item)
 		if (ca.core->tc->has_stop_signo)
 			item->pid->stop_signo = ca.core->tc->stop_signo;
 
+		if (ca.core->tc->has_fdsize)
+			rsti(item)->fdsize = ca.core->tc->fdsize;
+
 		if (item->pid->state != TASK_DEAD && !task_alive(item)) {
 			pr_err("Unknown task state %d\n", item->pid->state);
 			return -1;
@@ -1173,8 +1176,7 @@ static inline int fork_with_pid(struct pstree_item *item)
 			return -1;
 		}
 
-		fd = inherit_fd_lookup_id(pid_ns->ext_key);
-		if (fd < 0) {
+		if (!inherit_fd_lookup_id(pid_ns->ext_key, &fd) || fd < 0) {
 			pr_err("Unable to find an external pidns: %s\n", pid_ns->ext_key);
 			return -1;
 		}
@@ -1669,6 +1671,10 @@ static int __restore_task_with_children(void *_arg)
 	if (restore_task_uts_ns(current))
 		goto err;
 
+	/* CLONE_FILES tasks share the table of their parent, which owns it. */
+	if (task_alive(current) && !(rsti(current)->clone_flags & CLONE_FILES))
+		restore_fdsize(current);
+
 	if (restore_task_mnt_ns(current))
 		goto err;
 
@@ -2079,7 +2085,9 @@ static void reap_zombies(void)
 static int restore_root_task(struct pstree_item *init)
 {
 	int ret, fd, mnt_ns_fd = -1;
+	int orig_pid_ns_fd = -1;
 	int root_seized = 0;
+	struct ns_id *pid_ns = NULL;
 	struct pstree_item *item;
 	pid_t *pids = NULL;
 
@@ -2112,6 +2120,9 @@ static int restore_root_task(struct pstree_item *init)
 	if (prepare_namespace_before_tasks())
 		return -1;
 
+	if (init->ids)
+		pid_ns = lookup_ns_by_id(init->ids->pid_ns_id, &pid_ns_desc);
+
 	if (vpid(init) == INIT_PID) {
 		if (!(root_ns_mask & CLONE_NEWPID)) {
 			pr_err("This process tree can only be restored "
@@ -2121,22 +2132,38 @@ static int restore_root_task(struct pstree_item *init)
 			return -1;
 		}
 	} else if (root_ns_mask & CLONE_NEWPID) {
-		struct ns_id *ns;
 		/*
 		 * Restoring into an existing PID namespace. This disables
 		 * the check to require a PID 1 when restoring a process
 		 * which used to be in a PID namespace.
 		 */
-		ns = lookup_ns_by_id(init->ids->pid_ns_id, &pid_ns_desc);
-		if (!ns || !ns->ext_key) {
+		if (!pid_ns || !pid_ns->ext_key) {
 			pr_err("Can't restore pid namespace without the process init\n");
 			return -1;
 		}
 	}
 
+	if (pid_ns && pid_ns->ext_key) {
+		orig_pid_ns_fd = open_proc(PROC_SELF, "ns/pid");
+		if (orig_pid_ns_fd < 0)
+			goto out;
+	}
+
 	__restore_switch_stage_nw(CR_STATE_ROOT_TASK);
 
 	ret = fork_with_pid(init);
+	if (orig_pid_ns_fd >= 0) {
+		/*
+		 * The root inherits its external PID namespace. Restore the
+		 * coordinating CRIU process's namespace for later helpers and
+		 * plugin threads.
+		 */
+		if (restore_ns(orig_pid_ns_fd, &pid_ns_desc)) {
+			if (ret < 0)
+				goto out;
+			goto out_kill;
+		}
+	}
 	if (ret < 0)
 		goto out;
 
@@ -2469,6 +2496,7 @@ int prepare_task_entries(void)
 	task_entries->nr_threads = 0;
 	task_entries->nr_tasks = 0;
 	task_entries->nr_helpers = 0;
+	task_entries->asyncd_sk_id = -1;
 	futex_set(&task_entries->start, CR_STATE_FAIL);
 	mutex_init(&task_entries->userns_sync_lock);
 	mutex_init(&task_entries->cgroupd_sync_lock);
