@@ -405,6 +405,25 @@ static int dump_ip_raw_opts(int sk, int family, int proto, IpOptsRawEntry *r)
 #define IPV6_FREEBIND 78
 #endif
 
+static int dump_ip_checksum(int sk, IpOptsEntry *ioe)
+{
+	socklen_t len = sizeof(ioe->checksum);
+
+	if (getsockopt(sk, SOL_IP, IP_CHECKSUM, &ioe->checksum, &len)) {
+		if (errno == ENOPROTOOPT)
+			return 0;
+		pr_perror("Can't get IP_CHECKSUM");
+		return -1;
+	}
+	if (len != sizeof(ioe->checksum)) {
+		pr_err("Unexpected IP_CHECKSUM length: %u\n", len);
+		return -1;
+	}
+
+	ioe->has_checksum = !!ioe->checksum;
+	return 0;
+}
+
 static int dump_ip_opts(int sk, int family, int type, int proto, IpOptsEntry *ioe)
 {
 	int ret = 0;
@@ -424,6 +443,9 @@ static int dump_ip_opts(int sk, int family, int type, int proto, IpOptsEntry *io
 			/* Due to kernel code we can use SOL_IP instead of SOL_IPV6 */
 			ret |= dump_opt(sk, SOL_IP, IP_FREEBIND, &ioe->freebind);
 		ret |= dump_opt(sk, SOL_IPV6, IPV6_RECVPKTINFO, &ioe->pktinfo);
+		ret |= dump_opt(sk, SOL_IPV6, IPV6_TCLASS, &ioe->tclass);
+		ret |= dump_opt(sk, SOL_IPV6, IPV6_RECVTCLASS, &ioe->recvtclass);
+		ret |= dump_opt(sk, SOL_IPV6, IPV6_RECVERR, &ioe->ipv6_recverr);
 	} else {
 		ret |= dump_opt(sk, SOL_IP, IP_FREEBIND, &ioe->freebind);
 		ret |= dump_opt(sk, SOL_IP, IP_PKTINFO, &ioe->pktinfo);
@@ -432,14 +454,23 @@ static int dump_ip_opts(int sk, int family, int type, int proto, IpOptsEntry *io
 	}
 
 	/* Non-raw IPv6 sockets also accept SOL_IP options for IPv4 traffic. */
-	if (family == AF_INET || type != SOCK_RAW)
+	if (family == AF_INET || type != SOCK_RAW) {
 		ret |= dump_opt(sk, SOL_IP, IP_RECVTOS, &ioe->recvtos);
+		ret |= dump_opt(sk, SOL_IP, IP_RECVTTL, &ioe->recvttl);
+		ret |= dump_opt(sk, SOL_IP, IP_RECVERR, &ioe->recverr);
+		ret |= dump_ip_checksum(sk, ioe);
+	}
 
 	ioe->has_freebind = ioe->freebind;
 	ioe->has_pktinfo = !!ioe->pktinfo;
 	ioe->has_tos = !!ioe->tos;
 	ioe->has_ttl = !!ioe->ttl;
 	ioe->has_recvtos = !!ioe->recvtos;
+	ioe->has_recvttl = !!ioe->recvttl;
+	ioe->has_tclass = !!ioe->tclass;
+	ioe->has_recvtclass = !!ioe->recvtclass;
+	ioe->has_recverr = !!ioe->recverr;
+	ioe->has_ipv6_recverr = !!ioe->ipv6_recverr;
 
 	return ret;
 }
@@ -851,6 +882,12 @@ int restore_ip_opts(int sk, int family, int proto, IpOptsEntry *ioe)
 			ret |= restore_opt(sk, SOL_IPV6, IPV6_FREEBIND, &ioe->freebind);
 		if (ioe->has_pktinfo)
 			ret |= restore_opt(sk, SOL_IPV6, IPV6_RECVPKTINFO, &ioe->pktinfo);
+		if (ioe->has_tclass)
+			ret |= restore_opt(sk, SOL_IPV6, IPV6_TCLASS, &ioe->tclass);
+		if (ioe->has_recvtclass)
+			ret |= restore_opt(sk, SOL_IPV6, IPV6_RECVTCLASS, &ioe->recvtclass);
+		if (ioe->has_ipv6_recverr)
+			ret |= restore_opt(sk, SOL_IPV6, IPV6_RECVERR, &ioe->ipv6_recverr);
 	} else {
 		if (ioe->has_freebind)
 			ret |= restore_opt(sk, SOL_IP, IP_FREEBIND, &ioe->freebind);
@@ -864,6 +901,12 @@ int restore_ip_opts(int sk, int family, int proto, IpOptsEntry *ioe)
 
 	if (ioe->has_recvtos)
 		ret |= restore_opt(sk, SOL_IP, IP_RECVTOS, &ioe->recvtos);
+	if (ioe->has_recvttl)
+		ret |= restore_opt(sk, SOL_IP, IP_RECVTTL, &ioe->recvttl);
+	if (ioe->has_recverr)
+		ret |= restore_opt(sk, SOL_IP, IP_RECVERR, &ioe->recverr);
+	if (ioe->has_checksum)
+		ret |= restore_opt(sk, SOL_IP, IP_CHECKSUM, &ioe->checksum);
 
 	if (ioe->raw)
 		ret |= restore_ip_raw_opts(sk, family, proto, ioe->raw);
