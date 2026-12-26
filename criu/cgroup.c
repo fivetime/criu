@@ -237,6 +237,8 @@ static bool cgroup_contains(char **controllers, unsigned int n_controllers, char
 /* Context shared while collecting one controller hierarchy. */
 static struct cg_controller *current_controller;
 static unsigned int path_pref_len;
+/* Root of the dumped cgroup namespace, NULL if there is none. */
+static const char *current_cgns_root;
 
 #define EXACT_MATCH  0
 #define PARENT_MATCH 1
@@ -465,6 +467,18 @@ static int add_cgroup_properties(const char *fpath, struct cgroup_dir *ncd, stru
 	if (controller->controllers[0][0] == 0) {
 		if (dump_cg_props_array(fpath, ncd, &cgp_global_v2, controller) < 0) {
 			pr_err("dumping global properties v2 failed\n");
+			return -1;
+		}
+
+		/*
+		 * The limits of a cgroup namespace root belong to whoever
+		 * created the container: the kernel doesn't let the namespace
+		 * change them, and on restore they are set up anew, possibly
+		 * with other values.
+		 */
+		if ((!current_cgns_root || strcmp(ncd->path, current_cgns_root)) &&
+		    dump_cg_props_array(fpath, ncd, &cgp_limits_v2, controller) < 0) {
+			pr_err("dumping limits v2 failed\n");
 			return -1;
 		}
 	} else {
@@ -897,6 +911,7 @@ static int collect_cgroups(struct list_head *ctls)
 			memcpy(namespace_root, cc->path, cc->cgns_prefix);
 			namespace_root[cc->cgns_prefix] = '\0';
 			root = namespace_root;
+			current_cgns_root = namespace_root;
 		}
 		if (opts.new_global_cg_root)
 			root = opts.new_global_cg_root;
@@ -916,6 +931,7 @@ static int collect_cgroups(struct list_head *ctls)
 			root++;
 		ret = collect_cgroup_tree(openat(fd, *root ? root : ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC),
 					  path, strlen(path));
+		current_cgns_root = NULL;
 
 		if (ret < 0)
 			pr_perror("failed walking %s for empty cgroups", path);
@@ -1946,6 +1962,64 @@ out:
 	return ret;
 }
 
+/* Returns how many tasks of a cgroup2 the OOM killer has killed. */
+static int read_oom_kills(char *path, size_t path_size, size_t off, unsigned long *kills)
+{
+	char buf[1024], *pos;
+	ssize_t len;
+	int fd;
+
+	if (append_cgroup_dir(path, path_size, off, "memory.events", NULL))
+		return -1;
+
+	fd = openat(get_service_fd(CGROUP_YARD), path, O_RDONLY);
+	if (fd < 0) {
+		pr_perror("Unable to open %s", path);
+		return -1;
+	}
+
+	len = read(fd, buf, sizeof(buf) - 1);
+	if (len < 0) {
+		pr_perror("Unable to read %s", path);
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	buf[len] = 0;
+
+	pos = strstr(buf, "\noom_kill ");
+	if (!pos || sscanf(pos, "\noom_kill %lu", kills) != 1) {
+		pr_err("No oom_kill counter in %s\n", path);
+		return -1;
+	}
+
+	return 0;
+}
+
+/*
+ * The kernel enforces a memory.max below the current usage right away and
+ * kills tasks if it can't reclaim enough. Don't report a successful restore of
+ * a tree that has just lost one of its tasks.
+ */
+static int restore_memory_max(const CgroupPropEntry *p, char *path, size_t path_size, size_t off)
+{
+	unsigned long before, after;
+
+	if (read_oom_kills(path, path_size, off, &before))
+		return -1;
+	if (restore_cgroup_prop(p, path, path_size, off, false, false) < 0)
+		return -1;
+	if (read_oom_kills(path, path_size, off, &after))
+		return -1;
+
+	if (after != before) {
+		pr_err("Restoring memory.max %s killed %lu task(s), see %s\n", p->value, after - before, path);
+		return -1;
+	}
+
+	return 0;
+}
+
 static int prepare_cgroup_dir_properties(char *path, size_t path_size, size_t off, CgroupDirEntry **ents, unsigned int n_ents)
 {
 	unsigned int i, j;
@@ -1981,6 +2055,12 @@ static int prepare_cgroup_dir_properties(char *path, size_t path_size, size_t of
 			 */
 			if (strcmp(p->name, "net_prio.ifpriomap") == 0) {
 				if (restore_cgroup_ifpriomap(p, path, path_size, off2))
+					return -1;
+				continue;
+			}
+
+			if (strcmp(p->name, "memory.max") == 0 && strcmp(p->value, "max")) {
+				if (restore_memory_max(p, path, path_size, off2))
 					return -1;
 				continue;
 			}
