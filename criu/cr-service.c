@@ -143,17 +143,21 @@ static void set_resp_err(CriuResp *resp)
 	resp->cr_errmsg = log_first_err();
 }
 
-static void send_criu_err(int sk, char *msg)
+static void send_criu_err_resp(int sk)
 {
 	CriuResp resp = CRIU_RESP__INIT;
-
-	pr_perror("RPC error: %s", msg);
 
 	resp.type = CRIU_REQ_TYPE__EMPTY;
 	resp.success = false;
 	set_resp_err(&resp);
 
 	send_criu_msg(sk, &resp);
+}
+
+static void send_criu_err(int sk, char *msg)
+{
+	pr_perror("RPC error: %s", msg);
+	send_criu_err_resp(sk);
 }
 
 int send_criu_dump_resp(int socket_fd, bool success, bool restored)
@@ -578,7 +582,11 @@ static int setup_opts_from_req(int sk, CriuOpts *req)
 	}
 
 	if (req->ps) {
-		opts.port = (short)req->ps->port;
+		if (req->ps->port < 0 || req->ps->port > USHRT_MAX) {
+			pr_err("Invalid page server port %d\n", req->ps->port);
+			goto err;
+		}
+		opts.port = req->ps->port;
 
 		if (req->ps->address) {
 			SET_CHAR_OPTS(addr, req->ps->address);
@@ -1105,28 +1113,84 @@ out:
 	return success ? 0 : -1;
 }
 
-static int pre_dump_loop(int sk, CriuReq *msg)
+static int chk_keepopen_req(CriuReq *msg)
+{
+	if (!msg->keep_open)
+		return 0;
+
+	/*
+	 * Service may (well, it will) leave some
+	 * resources leaked after processing e.g.
+	 * dump or restore requests. Before we audit
+	 * the code for this, let's first enable
+	 * mreq RPCs for those requests we know do
+	 * good work
+	 */
+
+	if (msg->type == CRIU_REQ_TYPE__PAGE_SERVER)
+		/* This just fork()-s so no leaks */
+		return 0;
+	if (msg->type == CRIU_REQ_TYPE__PAGE_SERVER_CHLD)
+		/* This just fork()-s so no leaks */
+		return 0;
+	else if (msg->type == CRIU_REQ_TYPE__CPUINFO_DUMP || msg->type == CRIU_REQ_TYPE__CPUINFO_CHECK)
+		return 0;
+	else if (msg->type == CRIU_REQ_TYPE__FEATURE_CHECK)
+		return 0;
+	else if (msg->type == CRIU_REQ_TYPE__VERSION)
+		return 0;
+
+	return -1;
+}
+
+/*
+ * A bad keep_open request is a protocol error, not a failed syscall,
+ * so log it without errno before replying to the client. The request
+ * handlers have not set up the first error yet when this is the first
+ * request on the connection, so do it here to put the message into
+ * cr_errmsg.
+ */
+static int chk_keepopen_req_reply(int sk, CriuReq *msg)
+{
+	if (!chk_keepopen_req(msg))
+		return 0;
+
+	if (log_keep_err())
+		pr_perror("Can't tune log");
+	pr_err("RPC error: Bad keep_open req\n");
+	send_criu_err_resp(sk);
+	return -1;
+}
+
+/*
+ * Each received request replaces *msg, so that the caller always
+ * holds (and frees) the latest one.
+ */
+static int pre_dump_loop(int sk, CriuReq **msg)
 {
 	int ret;
 
 	do {
-		ret = pre_dump_using_req(sk, msg->opts, false);
+		ret = pre_dump_using_req(sk, (*msg)->opts, false);
 		if (ret < 0)
 			return ret;
 
-		criu_req__free_unpacked(msg, NULL);
-		if (recv_criu_msg(sk, &msg) == -1) {
+		criu_req__free_unpacked(*msg, NULL);
+		*msg = NULL;
+		if (recv_criu_msg(sk, msg) != 0) {
 			pr_perror("Can't recv request");
 			return -1;
 		}
-	} while (msg->type == CRIU_REQ_TYPE__PRE_DUMP);
+		if (chk_keepopen_req_reply(sk, *msg))
+			return -1;
+	} while ((*msg)->type == CRIU_REQ_TYPE__PRE_DUMP);
 
-	if (msg->type != CRIU_REQ_TYPE__DUMP) {
+	if ((*msg)->type != CRIU_REQ_TYPE__DUMP) {
 		send_criu_err(sk, "Bad req seq");
 		return -1;
 	}
 
-	return dump_using_req(sk, msg->opts);
+	return dump_using_req(sk, (*msg)->opts);
 }
 
 static int start_page_server_req(int sk, CriuOpts *req, bool daemon_mode)
@@ -1186,23 +1250,22 @@ static int start_page_server_req(int sk, CriuOpts *req, bool daemon_mode)
 	if (daemon_mode) {
 		if (waitpid(pid, &ret, 0) != pid) {
 			pr_perror("Unable to wait %d", pid);
-			goto out;
+			goto out_close;
 		}
 		if (WIFEXITED(ret)) {
 			if (WEXITSTATUS(ret)) {
 				pr_err("Child exited with an error\n");
-				goto out;
+				goto out_close;
 			}
 		} else {
 			pr_err("Child wasn't terminated normally\n");
-			goto out;
+			goto out_close;
 		}
 	}
 
 	count = read(start_pipe[0], &info, sizeof(info));
-	close(start_pipe[0]);
 	if (count != sizeof(info))
-		goto out;
+		goto out_close;
 
 	ps.pid = info.pid;
 	ps.has_port = true;
@@ -1213,41 +1276,13 @@ static int start_page_server_req(int sk, CriuOpts *req, bool daemon_mode)
 	resp.ps = &ps;
 
 	pr_debug("Page server started\n");
+out_close:
+	close(start_pipe[0]);
 out:
 	resp.type = CRIU_REQ_TYPE__PAGE_SERVER;
 	resp.success = success;
 	set_resp_err(&resp);
 	return send_criu_msg(sk, &resp);
-}
-
-static int chk_keepopen_req(CriuReq *msg)
-{
-	if (!msg->keep_open)
-		return 0;
-
-	/*
-	 * Service may (well, it will) leave some
-	 * resources leaked after processing e.g.
-	 * dump or restore requests. Before we audit
-	 * the code for this, let's first enable
-	 * mreq RPCs for those requests we know do
-	 * good work
-	 */
-
-	if (msg->type == CRIU_REQ_TYPE__PAGE_SERVER)
-		/* This just fork()-s so no leaks */
-		return 0;
-	if (msg->type == CRIU_REQ_TYPE__PAGE_SERVER_CHLD)
-		/* This just fork()-s so no leaks */
-		return 0;
-	else if (msg->type == CRIU_REQ_TYPE__CPUINFO_DUMP || msg->type == CRIU_REQ_TYPE__CPUINFO_CHECK)
-		return 0;
-	else if (msg->type == CRIU_REQ_TYPE__FEATURE_CHECK)
-		return 0;
-	else if (msg->type == CRIU_REQ_TYPE__VERSION)
-		return 0;
-
-	return -1;
 }
 
 /*
@@ -1478,7 +1513,7 @@ more:
 		goto err;
 	}
 
-	if (chk_keepopen_req(msg))
+	if (chk_keepopen_req_reply(sk, msg))
 		goto err;
 
 	switch (msg->type) {
@@ -1492,7 +1527,7 @@ more:
 		ret = check(sk, msg->opts);
 		break;
 	case CRIU_REQ_TYPE__PRE_DUMP:
-		ret = pre_dump_loop(sk, msg);
+		ret = pre_dump_loop(sk, &msg);
 		break;
 	case CRIU_REQ_TYPE__PAGE_SERVER:
 		ret = start_page_server_req(sk, msg->opts, true);
@@ -1524,11 +1559,14 @@ more:
 
 	if (!ret && msg->keep_open) {
 		criu_req__free_unpacked(msg, NULL);
+		msg = NULL;
 		ret = -1;
 		goto more;
 	}
 
 err:
+	if (msg)
+		criu_req__free_unpacked(msg, NULL);
 	return ret;
 }
 

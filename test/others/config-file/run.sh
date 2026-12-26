@@ -7,7 +7,8 @@
 # by the options used in this file.
 #
 # This script tries to only exit if criu crashes. A return value
-# of '1' should not stop the script.
+# of '1' should not stop the script, except in the expect_* checks
+# at the end.
 
 set -xbm
 
@@ -105,4 +106,69 @@ $CRIU check --file-validation filesizefilesize
 $CRIU dump --file-validation filesize
 $CRIU restore --file-validation buildid
 $CRIU check --file-validation buildid --deprecated
+
+# Numbers with trailing garbage or out of range must be rejected
+expect_bad_arg() {
+	local out rc
+
+	out=$($CRIU check "$@" 2>&1)
+	rc=$?
+	if [ $rc -ne 1 ] || ! grep -q "invalid argument for" <<<"$out"; then
+		echo "criu did not reject: $*"
+		exit 1
+	fi
+}
+
+expect_good_arg() {
+	local out
+
+	out=$($CRIU check "$@" 2>&1)
+	if grep -q "invalid argument for" <<<"$out"; then
+		echo "criu rejected: $*"
+		exit 1
+	fi
+}
+
+expect_bad_arg -t 12x
+expect_bad_arg -v4x
+expect_bad_arg --close 3x
+expect_bad_arg --close -1
+expect_bad_arg --port 99999
+expect_bad_arg --timeout 5x
+expect_bad_arg --timeout -5
+expect_bad_arg --ps-socket 1x
+expect_bad_arg --ps-socket -1
+expect_bad_arg --status-fd 3x
+expect_bad_arg --status-fd -1
+expect_good_arg -t 1
+expect_good_arg -v4
+expect_good_arg --close 99
+expect_good_arg --port 20000
+expect_good_arg --timeout 5
+
+# A property list must not end after a ','. criu parses --cgroup-props
+# before it looks for the task, so a PID above pid_max is enough here.
+cgroup_props_errors() {
+	$CRIU dump -t 2147483647 --cgroup-props "$1" 2>&1 | grep "Error.*cg-prop: "
+}
+
+expect_bad_cgroup_props() {
+	if ! cgroup_props_errors "$1" | grep -q "Expected property name"; then
+		echo "criu did not reject cgroup properties: $1"
+		exit 1
+	fi
+}
+
+expect_good_cgroup_props() {
+	if [ -n "$(cgroup_props_errors "$1")" ]; then
+		echo "criu rejected cgroup properties: $1"
+		exit 1
+	fi
+}
+
+cgp_prefix=$'"cpu":\n - "strategy": "replace"\n - "properties": '
+expect_bad_cgroup_props "${cgp_prefix}[\"cpu.shares\","
+expect_bad_cgroup_props "${cgp_prefix}[\"cpu.shares\", \"cpu.cfs_quota_us"
+expect_good_cgroup_props "${cgp_prefix}[\"cpu.shares\", \"cpu.cfs_quota_us\"]"
+expect_good_cgroup_props "${cgp_prefix}[]"
 exit 0

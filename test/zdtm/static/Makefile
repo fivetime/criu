@@ -44,6 +44,7 @@ TST_NOFILE	:=				\
 		socket_udp-broadcast		\
 		socket_udp-corked		\
 		socket6_udp			\
+		socket6_udp_mcast		\
 		socket_udp_shutdown		\
 		socket_icmp			\
 		socket6_icmp			\
@@ -100,6 +101,7 @@ TST_NOFILE	:=				\
 		sockets02-seqpacket		\
 		sockets_spair			\
 		sockets_spair_seqpacket		\
+		sockets_spair_lowpid		\
 		socket_queues			\
 		socket_queues_seqpacket		\
 		socket-raw			\
@@ -263,6 +265,7 @@ TST_NOFILE	:=				\
 		bridge				\
 		vfork00				\
 		oom_score_adj			\
+		coredump_filter			\
 		loginuid			\
 		cgroupns			\
 		cgroupns_ignore			\
