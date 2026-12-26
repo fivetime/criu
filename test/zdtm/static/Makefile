@@ -464,6 +464,8 @@ TST_DIR		=				\
 		cgroupv2_fds_namespace		\
 		cgroupv2_fds_deep			\
 		cgroupv2_file_bind		\
+		cgroupv2_limits			\
+		cgroupv2_limits_ns		\
 		shared_mount_propagation	\
 		overmount_with_shared_parent	\
 		inotify00			\
